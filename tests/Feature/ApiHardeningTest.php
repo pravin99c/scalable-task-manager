@@ -152,4 +152,84 @@ class ApiHardeningTest extends TestCase
             'status' => 'DONE',
         ]);
     }
+
+    public function test_authenticated_v1_endpoints_are_rate_limited_per_user(): void
+    {
+        $user = User::factory()->create();
+        $other = User::factory()->create();
+        $project = Project::factory()->create(['created_by' => $user->id]);
+        $task = Task::factory()->create([
+            'project_id' => $project->id,
+            'created_by' => $user->id,
+        ]);
+        $userHeaders = $this->bearer($user);
+        $otherHeaders = $this->bearer($other);
+
+        for ($attempt = 1; $attempt <= 58; $attempt++) {
+            $response = $this->getJson('/api/v1/projects', $userHeaders)->assertOk();
+            $this->assertSame('60', $response->headers->get('X-RateLimit-Limit'));
+            $this->assertSame((string) (60 - $attempt), $response->headers->get('X-RateLimit-Remaining'));
+        }
+
+        $this->getJson('/api/v1/tasks', $userHeaders)
+            ->assertOk()
+            ->assertHeader('X-RateLimit-Limit', '60')
+            ->assertHeader('X-RateLimit-Remaining', '1');
+
+        $this->getJson("/api/v1/projects/{$project->id}/members", $userHeaders)
+            ->assertOk()
+            ->assertHeader('X-RateLimit-Limit', '60')
+            ->assertHeader('X-RateLimit-Remaining', '0');
+
+        $throttled = $this->getJson("/api/v1/tasks/{$task->id}/comments", $userHeaders)
+            ->assertStatus(429)
+            ->assertHeader('X-RateLimit-Limit', '60')
+            ->assertHeader('X-RateLimit-Remaining', '0');
+        $this->assertNotNull($throttled->headers->get('Retry-After'));
+
+        // Distinct authenticated users receive isolated rate-limit buckets.
+        Auth::forgetGuards();
+        $this->getJson('/api/v1/projects', $otherHeaders)
+            ->assertOk()
+            ->assertHeader('X-RateLimit-Limit', '60')
+            ->assertHeader('X-RateLimit-Remaining', '59');
+    }
+
+    public function test_authenticated_v2_endpoints_are_rate_limited_with_headers_and_envelope(): void
+    {
+        $user = User::factory()->create();
+        $other = User::factory()->create();
+        $userHeaders = $this->bearer($user);
+        $otherHeaders = $this->bearer($other);
+
+        for ($attempt = 1; $attempt <= 60; $attempt++) {
+            $this->getJson('/api/v2/projects', $userHeaders)
+                ->assertOk()
+                ->assertHeader('X-RateLimit-Limit', '60')
+                ->assertHeader('X-RateLimit-Remaining', (string) (60 - $attempt));
+        }
+
+        $throttled = $this->getJson('/api/v2/projects', $userHeaders)
+            ->assertStatus(429)
+            ->assertHeader('X-RateLimit-Limit', '60')
+            ->assertHeader('X-RateLimit-Remaining', '0')
+            ->assertJsonPath('data', null)
+            ->assertJsonPath('message', 'Too many requests.')
+            ->assertJsonPath('meta', null)
+            ->assertJsonPath('links', null)
+            ->assertJsonStructure(['data', 'message', 'errors', 'meta', 'links']);
+        $this->assertNotNull($throttled->headers->get('Retry-After'));
+
+        // v1 and v2 share the same named `api` per-user bucket.
+        $this->getJson('/api/v1/projects', $userHeaders)
+            ->assertStatus(429)
+            ->assertHeader('X-RateLimit-Remaining', '0');
+
+        // Another user from the same IP is unaffected.
+        Auth::forgetGuards();
+        $this->getJson('/api/v2/projects', $otherHeaders)
+            ->assertOk()
+            ->assertHeader('X-RateLimit-Limit', '60')
+            ->assertHeader('X-RateLimit-Remaining', '59');
+    }
 }
