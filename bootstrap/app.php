@@ -54,7 +54,7 @@ return Application::configure(basePath: dirname(__DIR__))
         });
         $exceptions->render(function (TooManyRequestsHttpException $e, Request $request) {
             return $request->is('api/v2/*')
-                ? ApiResponse::error('Too many requests.', 429)
+                ? ApiResponse::error('Too many requests.', 429)->withHeaders($e->getHeaders())
                 : null;
         });
     })->create();
